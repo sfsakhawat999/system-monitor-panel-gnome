@@ -10,3 +10,7 @@ src/schemas/gschemas.compiled
 
 # Analyzer virtualenv, built on demand by `make shexli`.
 .shexli-venv/
+
+# Python bytecode cache from testing helper scripts
+__pycache__/
+*.pyc

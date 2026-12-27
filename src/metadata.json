@@ -1,9 +1,9 @@
 {
-  "uuid": "system-monitor-panel@naimur",
-  "name": "System Monitor",
-  "description": "Monitor CPU, memory, disk, network, and temperature directly from the top panel. Open the dropdown dashboard for per-core CPU usage, memory and swap details, per-filesystem disk usage, live network speeds, and hardware sensor readings. Customize which metrics are shown and the order they appear in, refresh interval, temperature unit (°C/°F), network units (bytes/bits), and panel position.",
+  "uuid": "system-monitor-panel-netmon@sfsakhawat999",
+  "name": "System Monitor (NetMon)",
+  "description": "Fork of System Monitor adding live top-5 per-process external network usage (TCP + UDP/QUIC) via an on-demand eBPF helper. Monitors CPU, GPU, memory, disk, network, and temperature directly from the top panel.",
   "shell-version": ["48", "49", "50", "51"],
-  "version-name": "3.2",
-  "settings-schema": "org.gnome.shell.extensions.system-monitor-panel",
-  "url": "https://github.com/naimur900/system-monitor-panel-gnome"
+  "version-name": "3.2-netmon.1",
+  "settings-schema": "org.gnome.shell.extensions.system-monitor-panel-netmon",
+  "url": "https://github.com/sfsakhawat999/system-monitor-panel-gnome"
 }

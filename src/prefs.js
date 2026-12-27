@@ -422,6 +422,18 @@ export default class SystemMonitorPreferences extends ExtensionPreferences {
         );
         cardGroup.add(netCardRow);
 
+        const netAppsCardRow = new Adw.SwitchRow({
+            title: 'Show Top Network Apps Card',
+            subtitle: 'Display live top 5 per-process external network usage (requires smp-netmon helper)',
+        });
+        settings.bind(
+            'show-network-apps-card',
+            netAppsCardRow,
+            'active',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        cardGroup.add(netAppsCardRow);
+
         // ── Display Group ──
         const displayGroup = new Adw.PreferencesGroup({
             title: 'Display Options',

@@ -1,0 +1,13 @@
+[Unit]
+Description=Per-process eBPF network monitor socket for System Monitor GNOME extension
+
+[Socket]
+ListenStream=/run/smp-netmon/netmon.sock
+RuntimeDirectory=smp-netmon
+RuntimeDirectoryMode=0755
+SocketMode=0660
+SocketGroup=@GROUP@
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

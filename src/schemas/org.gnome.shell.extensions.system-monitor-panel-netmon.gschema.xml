@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
-  <schema id="org.gnome.shell.extensions.system-monitor-panel"
-          path="/org/gnome/shell/extensions/system-monitor-panel/">
+  <schema id="org.gnome.shell.extensions.system-monitor-panel-netmon"
+          path="/org/gnome/shell/extensions/system-monitor-panel-netmon/">
 
     <key name="refresh-interval" type="i">
       <default>30</default>
@@ -125,6 +125,15 @@
       <default>true</default>
       <summary>Show network card</summary>
       <description>Whether to show the network card in the dropdown menu.</description>
+    </key>
+
+    <key name="show-network-apps-card" type="b">
+      <default>true</default>
+      <summary>Show top network apps card</summary>
+      <description>
+        Whether to show live per-process external network usage (top 5 apps) in
+        the dropdown menu. Requires the smp-netmon eBPF helper service.
+      </description>
     </key>
 
     <key name="show-icons" type="b">

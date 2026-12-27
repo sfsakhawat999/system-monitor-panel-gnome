@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
 import GioUnix from 'gi://GioUnix';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -20,6 +21,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
+import { NetAppsClient } from './netAppsClient.js';
 import { PANEL_METRICS, sanitizePanelOrder } from './panelMetrics.js';
 import { UpdateNotice } from './updateNotice.js';
 
@@ -2424,6 +2426,181 @@ class NetworkCardItem extends St.BoxLayout {
     }
 });
 
+const MAX_NET_APPS = 5;
+
+const NetworkAppsCardItem = GObject.registerClass(
+class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
+    _init(extension) {
+        super._init({
+            reactive: false,
+            can_focus: false,
+            style_class: 'smp-card',
+        });
+        this.orientation = Clutter.Orientation.VERTICAL;
+
+        const header = new St.BoxLayout({style_class: 'smp-card-header'});
+        this.add_child(header);
+
+        const icon = new St.Icon({
+            gicon: Gio.icon_new_for_string(`${extension.path}/icons/smp-network-symbolic.svg`),
+            style_class: 'smp-card-icon smp-color-net',
+        });
+        header.add_child(icon);
+
+        const title = new St.Label({
+            text: 'Top Network Apps',
+            style_class: 'smp-card-title',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        header.add_child(title);
+
+        header.add_child(new St.Widget({x_expand: true}));
+
+        this._badgeLabel = new St.Label({
+            text: 'eBPF',
+            style_class: 'smp-netapp-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        header.add_child(this._badgeLabel);
+
+        const cols = new St.BoxLayout({style_class: 'smp-netapps-header'});
+        cols.add_child(new St.Label({
+            text: 'PROCESS',
+            style_class: 'smp-section-subtitle smp-netapp-col-name',
+            x_expand: true,
+        }));
+        cols.add_child(new St.Label({
+            text: '↓ DOWN',
+            style_class: 'smp-section-subtitle smp-netapp-col-rate',
+        }));
+        cols.add_child(new St.Label({
+            text: '↑ UP',
+            style_class: 'smp-section-subtitle smp-netapp-col-rate',
+        }));
+        this._columnsHeader = cols;
+        this._columnsHeader.visible = false;
+        this.add_child(cols);
+
+        this._rowsContainer = new St.BoxLayout({
+            style_class: 'smp-netapps-container',
+        });
+        this._rowsContainer.orientation = Clutter.Orientation.VERTICAL;
+        this.add_child(this._rowsContainer);
+
+        this._rows = [];
+
+        this._statusLabel = new St.Label({
+            text: 'Waiting for live data…',
+            style_class: 'smp-no-sensors',
+        });
+        this._statusLabel.clutter_text.line_wrap = true;
+        this.add_child(this._statusLabel);
+    }
+
+    update(payload, useBits = false) {
+        const status = payload?.status ?? 'starting';
+        if (status === 'ok') {
+            this._badgeLabel.text = 'LIVE';
+            this._badgeLabel.style_class = 'smp-netapp-badge';
+
+            const apps = Array.isArray(payload.apps)
+                ? payload.apps.slice(0, MAX_NET_APPS)
+                : [];
+
+            if (apps.length === 0) {
+                this._columnsHeader.visible = false;
+                this._rowsContainer.visible = false;
+                resizeRowPool(this._rows, 0, () => this._createAppRow());
+                this._statusLabel.text = 'No active external traffic';
+                this._statusLabel.visible = true;
+                return;
+            }
+
+            this._statusLabel.visible = false;
+            this._columnsHeader.visible = true;
+            this._rowsContainer.visible = true;
+
+            resizeRowPool(this._rows, apps.length, () => this._createAppRow());
+            apps.forEach((app, i) => {
+                const row = this._rows[i];
+                row.name.text = app.name || 'unknown';
+                if (app.pids > 1) {
+                    row.pids.text = `×${app.pids}`;
+                    row.pids.visible = true;
+                } else {
+                    row.pids.visible = false;
+                }
+                row.down.text = app.rx > 0 ? formatSpeed(app.rx, useBits) : '—';
+                row.up.text = app.tx > 0 ? formatSpeed(app.tx, useBits) : '—';
+            });
+            return;
+        }
+
+        this._columnsHeader.visible = false;
+        this._rowsContainer.visible = false;
+        resizeRowPool(this._rows, 0, () => this._createAppRow());
+        this._statusLabel.visible = true;
+
+        if (status === 'starting') {
+            this._badgeLabel.text = 'STARTING';
+            this._badgeLabel.style_class = 'smp-netapp-badge smp-netapp-badge-muted';
+            this._statusLabel.text = 'Starting eBPF network monitor…';
+        } else if (status === 'unavailable') {
+            this._badgeLabel.text = 'OFFLINE';
+            this._badgeLabel.style_class = 'smp-netapp-badge smp-netapp-badge-muted';
+            this._statusLabel.text = payload.error ||
+                'Helper not installed — run sudo ./helper/install.sh';
+        } else {
+            this._badgeLabel.text = 'ERROR';
+            this._badgeLabel.style_class = 'smp-netapp-badge smp-netapp-badge-muted';
+            this._statusLabel.text = payload.error || 'Per-process network monitor unavailable';
+        }
+    }
+
+    _createAppRow() {
+        const root = new St.BoxLayout({style_class: 'smp-netapp-row'});
+
+        const nameBox = new St.BoxLayout({
+            style_class: 'smp-netapp-name-box',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        const name = new St.Label({
+            style_class: 'smp-netapp-name',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        name.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        nameBox.add_child(name);
+
+        const pids = new St.Label({
+            style_class: 'smp-netapp-pids',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        nameBox.add_child(pids);
+
+        root.add_child(nameBox);
+
+        const down = new St.Label({
+            style_class: 'smp-netapp-down',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_align: Clutter.ActorAlign.END,
+        });
+        root.add_child(down);
+
+        const up = new St.Label({
+            style_class: 'smp-netapp-up',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_align: Clutter.ActorAlign.END,
+        });
+        root.add_child(up);
+
+        this._rowsContainer.add_child(root);
+        return {root, name, pids, down, up};
+    }
+});
+
 /**
  * Desktop IDs the footer's System Monitor button tries, in order, when the
  * user has not picked an app. Distros differ: Ubuntu 26.04 ships Resources in
@@ -2588,6 +2765,14 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._extension = extension;
         this._settings = extension.getSettings();
         this._metrics = new SystemMetrics();
+        this._lastNetAppsPayload = {status: 'starting', apps: []};
+        this._netAppsClient = new NetAppsClient(payload => {
+            this._lastNetAppsPayload = payload;
+            if (this._netAppsCard && this._shouldUpdateCard(this._netAppsCard)) {
+                const useBits = this._settings.get_string('network-unit') === 'bits';
+                this._netAppsCard.update(payload, useBits);
+            }
+        });
         this._timerId = null;
         this._seedTimeoutId = null;
         this._queuedRefreshId = null;
@@ -2637,8 +2822,12 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         // Clicking the panel button opens the dropdown, which pulls fresh data.
         this.menu.connectObject(
             'open-state-changed', (_menu, isOpen) => {
-                if (isOpen)
+                if (isOpen) {
                     this._refreshAll();
+                    this._syncNetAppsStream();
+                } else {
+                    this._netAppsClient.stop();
+                }
             }, this);
 
         // Only the interval change needs to restart the timer.
@@ -2776,6 +2965,9 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._tempNetRow.add_child(this._netCard);
         this.menu.addMenuItem(this._tempNetRow);
 
+        this._netAppsCard = new NetworkAppsCardItem(this._extension);
+        this.menu.addMenuItem(this._netAppsCard);
+
         this._footer = new FooterItem(this._extension, this);
         this.menu.addMenuItem(this._footer);
     }
@@ -2795,6 +2987,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         const showDiskCard = this._settings.get_boolean('show-disk-card');
         const showTempCard = this._settings.get_boolean('show-temperature-card');
         const showNetCard = this._settings.get_boolean('show-network-card');
+        const showNetAppsCard = this._settings.get_boolean('show-network-apps-card');
         const showIcons = this._settings.get_boolean('show-icons');
 
         this._cpuBox.container.visible = showCpu;
@@ -2818,11 +3011,29 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._diskCard.visible = showDiskCard;
         this._tempCard.visible = showTempCard;
         this._netCard.visible = showNetCard;
+        this._netAppsCard.visible = showNetAppsCard;
         // Hide each shared row entirely when neither of its cards is shown.
         this._memDiskRow.visible = showMemCard || showDiskCard;
         this._tempNetRow.visible = showTempCard || showNetCard;
 
+        if (this.menu.isOpen) {
+            this._syncNetAppsStream();
+            if (showNetAppsCard) {
+                const useBits = this._settings.get_string('network-unit') === 'bits';
+                this._netAppsCard.update(this._lastNetAppsPayload, useBits);
+            }
+        }
+
         this._applyPanelOrder();
+    }
+
+    _syncNetAppsStream() {
+        const shouldRun = this.menu.isOpen &&
+            this._settings.get_boolean('show-network-apps-card');
+        if (shouldRun)
+            this._netAppsClient.retry();
+        else
+            this._netAppsClient.stop();
     }
 
     /**
@@ -2919,6 +3130,9 @@ class SystemMonitorIndicator extends PanelMenu.Button {
                 console.error(`System Monitor: ${name} refresh failed`, e);
             });
         }
+
+        if (this._shouldUpdateCard(this._netAppsCard))
+            this._netAppsClient.retry();
     }
 
     async _refreshCpu() {
@@ -3099,6 +3313,8 @@ class SystemMonitorIndicator extends PanelMenu.Button {
 
         this._metrics.destroy();
         this._metrics = null;
+        this._netAppsClient.destroy();
+        this._netAppsClient = null;
         this._settings = null;
 
         super.destroy();

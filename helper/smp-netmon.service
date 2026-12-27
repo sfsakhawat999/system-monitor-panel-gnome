@@ -1,0 +1,15 @@
+[Unit]
+Description=Per-process eBPF network monitor helper for System Monitor GNOME extension
+Requires=smp-netmon.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/smp-netmon-helper --script /usr/local/libexec/smp-netmon.bt
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=/sys/kernel/btf /sys/kernel/tracing
+MemoryMax=256M
+KillMode=mixed
+TimeoutStopSec=5

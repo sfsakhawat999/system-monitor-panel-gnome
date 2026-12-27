@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""
+On-demand privileged eBPF helper for system-monitor-panel-gnome.
+
+Listens on a Unix stream socket (via systemd socket activation or --socket) and
+streams read-only newline-delimited JSON snapshots of per-process external
+network throughput (bytes/sec) computed by a fixed bpftrace program.
+
+Clients cannot send commands; any incoming data is discarded. When the last
+client disconnects, the helper keeps bpftrace warm for a short grace period and
+then exits cleanly so idle cost is zero.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+
+import argparse
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+DEFAULT_SCRIPT = "/usr/local/libexec/smp-netmon.bt"
+DEFAULT_IDLE_GRACE_SECONDS = 15.0
+MAX_APPS_EMITTED = 10
+RETRY_BACKOFF_SECONDS = 3.0
+SD_LISTEN_FDS_START = 3
+
+
+def acquire_listener(socket_path):
+    """Return a non-blocking AF_UNIX listening socket."""
+    listen_fds = int(os.environ.get("LISTEN_FDS", "0"))
+    listen_pid = int(os.environ.get("LISTEN_PID", "0"))
+    if listen_fds >= 1 and listen_pid == os.getpid():
+        sock = socket.socket(fileno=SD_LISTEN_FDS_START)
+        sock.setblocking(False)
+        return sock, True
+
+    if not socket_path:
+        raise RuntimeError("No systemd socket passed and no --socket path given")
+
+    parent = os.path.dirname(socket_path)
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(socket_path)
+    os.chmod(socket_path, 0o660)
+    sock.listen(16)
+    sock.setblocking(False)
+    return sock, False
+
+
+def parse_map_entries(mapping):
+    """Parse bpftrace map dict {'pid,comm': bytes} into {(pid, comm): int}."""
+    parsed = {}
+    if not isinstance(mapping, dict):
+        return parsed
+    for raw_key, raw_val in mapping.items():
+        if not isinstance(raw_val, (int, float)) or raw_val <= 0:
+            continue
+        pid_str, sep, comm = str(raw_key).partition(",")
+        if not sep:
+            comm = pid_str
+            pid = 0
+        else:
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                pid = 0
+        comm = comm.strip() or f"pid:{pid}"
+        parsed[(pid, comm)] = int(raw_val)
+    return parsed
+
+
+def build_snapshot(rx_map, tx_map, elapsed):
+    """Aggregate (pid, comm) byte counts by process name and compute B/s."""
+    dt = max(0.25, elapsed)
+    by_name = {}
+
+    for (pid, comm), nbytes in rx_map.items():
+        entry = by_name.setdefault(comm, {"rx": 0, "tx": 0, "pids": set()})
+        entry["rx"] += nbytes
+        if pid:
+            entry["pids"].add(pid)
+
+    for (pid, comm), nbytes in tx_map.items():
+        entry = by_name.setdefault(comm, {"rx": 0, "tx": 0, "pids": set()})
+        entry["tx"] += nbytes
+        if pid:
+            entry["pids"].add(pid)
+
+    total_rx = 0
+    total_tx = 0
+    apps = []
+    for name, entry in by_name.items():
+        rx_bps = round(entry["rx"] / dt)
+        tx_bps = round(entry["tx"] / dt)
+        if rx_bps <= 0 and tx_bps <= 0:
+            continue
+        total_rx += rx_bps
+        total_tx += tx_bps
+        apps.append({
+            "name": name,
+            "rx": rx_bps,
+            "tx": tx_bps,
+            "pids": len(entry["pids"]) or 1,
+        })
+
+    apps.sort(key=lambda a: (a["rx"] + a["tx"], a["rx"], a["tx"]), reverse=True)
+    return {
+        "status": "ok",
+        "interval": round(dt, 2),
+        "totalRx": total_rx,
+        "totalTx": total_tx,
+        "apps": apps[:MAX_APPS_EMITTED],
+    }
+
+
+def encode_line(payload):
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+class NetmonHelper:
+    def __init__(self, listener, socket_activated, script_path, bpftrace_bin, idle_grace):
+        self.listener = listener
+        self.socket_activated = socket_activated
+        self.script_path = script_path
+        self.bpftrace_bin = bpftrace_bin
+        self.idle_grace = idle_grace
+
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.listener, selectors.EVENT_READ, data="listener")
+
+        self.clients = set()
+        self.proc = None
+        self.stdout_fd = None
+        self.stderr_fd = None
+        self.stdout_buf = bytearray()
+        self.stderr_buf = bytearray()
+
+        self.pending_rx = {}
+        self.pending_tx = {}
+        self.last_tick_time = None
+        self.last_payload = encode_line({"status": "starting", "interval": 1.0, "apps": []})
+        self.has_live_sample = False
+
+        self.idle_deadline = time.monotonic() + self.idle_grace
+        self.retry_after = 0.0
+        self.running = True
+
+    def stop(self, *_args):
+        self.running = False
+
+    def _start_bpftrace(self):
+        if self.proc is not None:
+            return
+        now = time.monotonic()
+        if now < self.retry_after:
+            return
+
+        if not os.path.isfile(self.script_path):
+            self._broadcast_error(f"Missing probe script: {self.script_path}")
+            self.retry_after = now + RETRY_BACKOFF_SECONDS
+            return
+
+        cmd = [
+            self.bpftrace_bin,
+            "-q",
+            "--no-warnings",
+            "-B", "line",
+            "-f", "json",
+            self.script_path,
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except OSError as exc:
+            print(f"smp-netmon-helper: failed to start bpftrace: {exc}", file=sys.stderr, flush=True)
+            self._broadcast_error("Failed to start bpftrace")
+            self.retry_after = now + RETRY_BACKOFF_SECONDS
+            return
+
+        self.stdout_fd = self.proc.stdout.fileno()
+        self.stderr_fd = self.proc.stderr.fileno()
+        os.set_blocking(self.stdout_fd, False)
+        os.set_blocking(self.stderr_fd, False)
+        self.selector.register(self.stdout_fd, selectors.EVENT_READ, data="bpf_stdout")
+        self.selector.register(self.stderr_fd, selectors.EVENT_READ, data="bpf_stderr")
+
+        self.stdout_buf.clear()
+        self.stderr_buf.clear()
+        self.pending_rx = {}
+        self.pending_tx = {}
+        self.last_tick_time = None
+        self.has_live_sample = False
+        self.last_payload = encode_line({"status": "starting", "interval": 1.0, "apps": []})
+
+    def _stop_bpftrace(self):
+        proc = self.proc
+        if proc is None:
+            return
+        self.proc = None
+
+        for fd in (self.stdout_fd, self.stderr_fd):
+            if fd is not None:
+                try:
+                    self.selector.unregister(fd)
+                except (KeyError, ValueError):
+                    pass
+        self.stdout_fd = None
+        self.stderr_fd = None
+
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        self.has_live_sample = False
+        self.last_tick_time = None
+
+    def _broadcast_raw(self, raw_line):
+        dead = []
+        for client in self.clients:
+            try:
+                client.sendall(raw_line)
+            except (BrokenPipeError, ConnectionResetError, BlockingIOError, OSError):
+                dead.append(client)
+        for client in dead:
+            self._drop_client(client)
+
+    def _broadcast_error(self, message):
+        payload = encode_line({"status": "error", "error": message, "interval": 1.0, "apps": []})
+        self.last_payload = payload
+        self._broadcast_raw(payload)
+
+    def _accept_clients(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+            conn.setblocking(False)
+            self.clients.add(conn)
+            self.selector.register(conn, selectors.EVENT_READ, data=conn)
+            self.idle_deadline = None
+
+            if self.proc is None:
+                self._start_bpftrace()
+            try:
+                conn.sendall(self.last_payload)
+            except (BrokenPipeError, ConnectionResetError, BlockingIOError, OSError):
+                self._drop_client(conn)
+
+    def _drop_client(self, conn):
+        if conn not in self.clients:
+            return
+        self.clients.discard(conn)
+        try:
+            self.selector.unregister(conn)
+        except (KeyError, ValueError):
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if not self.clients:
+            self.idle_deadline = time.monotonic() + self.idle_grace
+
+    def _handle_client_read(self, conn):
+        # Strictly read-only stream: discard bytes, disconnect on EOF or error.
+        try:
+            data = conn.recv(1024)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop_client(conn)
+            return
+        if not data:
+            self._drop_client(conn)
+
+    def _handle_bpf_stdout(self):
+        eof = False
+        while True:
+            try:
+                chunk = os.read(self.stdout_fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            self.stdout_buf.extend(chunk)
+
+        while True:
+            nl = self.stdout_buf.find(b"\n")
+            if nl == -1:
+                break
+            raw = bytes(self.stdout_buf[:nl]).strip()
+            del self.stdout_buf[:nl + 1]
+            if raw:
+                self._process_bpf_line(raw)
+
+        if eof:
+            rc = self.proc.poll() if self.proc is not None else None
+            self._stop_bpftrace()
+            if self.clients:
+                self.retry_after = time.monotonic() + RETRY_BACKOFF_SECONDS
+                self._broadcast_error(f"bpftrace exited (code {rc})")
+
+    def _handle_bpf_stderr(self):
+        eof = False
+        while True:
+            try:
+                chunk = os.read(self.stderr_fd, 8192)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            self.stderr_buf.extend(chunk)
+
+        while True:
+            nl = self.stderr_buf.find(b"\n")
+            if nl == -1:
+                break
+            line = bytes(self.stderr_buf[:nl]).decode("utf-8", errors="replace").strip()
+            del self.stderr_buf[:nl + 1]
+            if line:
+                print(f"bpftrace: {line}", file=sys.stderr, flush=True)
+
+        if eof and self.stderr_fd is not None:
+            try:
+                self.selector.unregister(self.stderr_fd)
+            except (KeyError, ValueError):
+                pass
+            self.stderr_fd = None
+
+    def _process_bpf_line(self, raw):
+        try:
+            msg = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return
+
+        msg_type = msg.get("type")
+        data = msg.get("data")
+        if msg_type == "map" and isinstance(data, dict):
+            if "@rx" in data:
+                self.pending_rx = parse_map_entries(data["@rx"])
+            if "@tx" in data:
+                self.pending_tx = parse_map_entries(data["@tx"])
+        elif msg_type == "value" and data == "tick":
+            now = time.monotonic()
+            elapsed = 1.0 if self.last_tick_time is None else (now - self.last_tick_time)
+            self.last_tick_time = now
+            self.has_live_sample = True
+            self.retry_after = 0.0
+
+            snapshot = build_snapshot(self.pending_rx, self.pending_tx, elapsed)
+            self.pending_rx = {}
+            self.pending_tx = {}
+            payload = encode_line(snapshot)
+            self.last_payload = payload
+            self._broadcast_raw(payload)
+
+    def run(self):
+        try:
+            while self.running:
+                now = time.monotonic()
+                if not self.clients and self.idle_deadline is not None and now >= self.idle_deadline:
+                    self._stop_bpftrace()
+                    if self.socket_activated:
+                        break
+                    self.idle_deadline = None
+
+                if self.clients and self.proc is None and now >= self.retry_after:
+                    self._start_bpftrace()
+
+                timeout = 0.5
+                if not self.clients and self.idle_deadline is not None:
+                    timeout = max(0.05, min(timeout, self.idle_deadline - now))
+
+                events = self.selector.select(timeout=timeout)
+                for key, _mask in events:
+                    tag = key.data
+                    if tag == "listener":
+                        self._accept_clients()
+                    elif tag == "bpf_stdout":
+                        self._handle_bpf_stdout()
+                    elif tag == "bpf_stderr":
+                        self._handle_bpf_stderr()
+                    else:
+                        self._handle_client_read(tag)
+        finally:
+            self._stop_bpftrace()
+            for conn in list(self.clients):
+                self._drop_client(conn)
+            try:
+                self.selector.close()
+            except OSError:
+                pass
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Per-process eBPF network monitor helper")
+    parser.add_argument("--socket", help="Unix socket path (when not socket-activated)")
+    parser.add_argument("--script", default=DEFAULT_SCRIPT, help="Path to bpftrace script")
+    parser.add_argument("--bpftrace", default=shutil.which("bpftrace") or "/usr/bin/bpftrace")
+    parser.add_argument("--idle-grace", type=float, default=DEFAULT_IDLE_GRACE_SECONDS)
+    args = parser.parse_args()
+
+    listener, socket_activated = acquire_listener(args.socket)
+    helper = NetmonHelper(listener, socket_activated, args.script, args.bpftrace, args.idle_grace)
+    signal.signal(signal.SIGTERM, helper.stop)
+    signal.signal(signal.SIGINT, helper.stop)
+    try:
+        helper.run()
+    finally:
+        if not socket_activated and args.socket and os.path.exists(args.socket):
+            try:
+                os.unlink(args.socket)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

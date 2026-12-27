@@ -1,4 +1,4 @@
-UUID    = system-monitor-panel@naimur
+UUID    = system-monitor-panel-netmon@sfsakhawat999
 SRC     = src
 INSTALL_DIR = $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
 ZIP     = $(UUID).shell-extension.zip
@@ -7,7 +7,7 @@ ZIP     = $(UUID).shell-extension.zip
 # reused across runs, since building it hits the network.
 SHEXLI_VENV = .shexli-venv
 
-.PHONY: all schemas install uninstall enable disable pack check shexli clean-shexli logs prefs clean
+.PHONY: all schemas install uninstall install-helper uninstall-helper enable disable pack check shexli clean-shexli logs prefs clean
 
 all: schemas
 
@@ -27,6 +27,12 @@ install: schemas
 uninstall:
 	-gnome-extensions disable $(UUID)
 	rm -rf $(INSTALL_DIR)
+
+install-helper:
+	sudo ./helper/install.sh
+
+uninstall-helper:
+	sudo ./helper/uninstall.sh
 
 enable:
 	gnome-extensions enable $(UUID)
@@ -69,10 +75,11 @@ pack: schemas
 	rm -f $(ZIP)
 	gnome-extensions pack $(SRC) \
 		--extra-source=icons \
+		--extra-source=netAppsClient.js \
 		--extra-source=panelMetrics.js \
 		--extra-source=updateNotice.js \
 		--extra-source="$(CURDIR)/LICENSE" \
-		--schema=schemas/org.gnome.shell.extensions.system-monitor-panel.gschema.xml \
+		--schema=schemas/org.gnome.shell.extensions.system-monitor-panel-netmon.gschema.xml \
 		--force
 
 # Live extension logs. Ctrl-C to stop.

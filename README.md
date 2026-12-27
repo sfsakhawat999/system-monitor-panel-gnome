@@ -1,4 +1,22 @@
-# System Monitor
+# System Monitor (NetMon Fork)
+
+Fork of [`naimur900/system-monitor-panel-gnome`](https://github.com/naimur900/system-monitor-panel-gnome) that adds a **Top Network Apps** card showing live per-process external network usage (top 5, TCP + UDP/QUIC) using an on-demand `bpftrace` eBPF helper service.
+
+### Per-app network monitor helper (Linux, systemd, `bpftrace`)
+
+This fork uses a distinct UUID (`system-monitor-panel-netmon@sfsakhawat999`) so Extension Manager will not overwrite it. To enable live per-process network tracking:
+
+```bash
+sudo ./helper/install.sh   # installs helper + systemd socket unit for your group
+make install               # installs the extension
+```
+
+- Uses BTF `fentry`/`fexit` probes on `tcp_sendmsg`, `tcp_cleanup_rbuf`, `udp{,v6}_sendmsg`, and `udp{,v6}_recvmsg`, excluding loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`).
+- Runs **on demand** via `smp-netmon.socket`: `bpftrace` starts when the dropdown opens and stops 15 seconds after it closes (0% CPU when idle).
+- Toggle visibility in Preferences under **Menu → Show Top Network Apps Card**.
+- Remove the helper anytime with `sudo ./helper/uninstall.sh`.
+
+---
 
 A GNOME Shell extension that shows **CPU usage, memory usage, disk usage, network speed, and device temperature** right in the top panel, with a rich dropdown dashboard for detailed stats.
 

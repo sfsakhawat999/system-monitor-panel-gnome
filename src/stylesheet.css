@@ -299,6 +299,81 @@
   color: #2ec27e;
 }
 
+/* --- Top Network Apps List --- */
+
+.smp-netapps-header {
+  spacing: 8px;
+  padding-top: 2px;
+}
+
+.smp-netapp-col-name {
+  padding: 0;
+}
+
+.smp-netapp-col-rate {
+  width: 6.5em;
+  text-align: right;
+  padding: 0;
+}
+
+.smp-netapps-container {
+  spacing: 3px;
+}
+
+.smp-netapp-row {
+  spacing: 8px;
+  padding: 1px 0;
+}
+
+.smp-netapp-name-box {
+  spacing: 5px;
+}
+
+.smp-netapp-name {
+  font-size: 7.875pt;
+}
+
+.smp-netapp-pids {
+  font-size: 6pt;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.65);
+  background-color: rgba(255, 255, 255, 0.1);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+.smp-netapp-down {
+  font-size: 7.875pt;
+  font-weight: bold;
+  color: #2ec27e;
+  width: 6.5em;
+  text-align: right;
+  font-feature-settings: "tnum";
+}
+
+.smp-netapp-up {
+  font-size: 7.875pt;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.78);
+  width: 6.5em;
+  text-align: right;
+  font-feature-settings: "tnum";
+}
+
+.smp-netapp-badge {
+  font-size: 6pt;
+  font-weight: bold;
+  color: #2ec27e;
+  background-color: rgba(46, 194, 126, 0.15);
+  border-radius: 3px;
+  padding: 0 5px;
+}
+
+.smp-netapp-badge-muted {
+  color: rgba(255, 255, 255, 0.65);
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
 /* Swap usage */
 .smp-swap-box {
   margin-top: 4px;
@@ -585,6 +660,29 @@
 
 .smp-light .smp-net-speed-value {
   color: #1b8553;
+}
+
+.smp-light .smp-netapp-down {
+  color: #1b8553;
+}
+
+.smp-light .smp-netapp-up {
+  color: rgba(34, 34, 38, 0.78);
+}
+
+.smp-light .smp-netapp-pids {
+  color: rgba(34, 34, 38, 0.7);
+  background-color: rgba(34, 34, 38, 0.08);
+}
+
+.smp-light .smp-netapp-badge {
+  color: #1b8553;
+  background-color: rgba(27, 133, 83, 0.12);
+}
+
+.smp-light .smp-netapp-badge-muted {
+  color: rgba(34, 34, 38, 0.65);
+  background-color: rgba(34, 34, 38, 0.08);
 }
 
 .smp-light .smp-gpu-badge {
