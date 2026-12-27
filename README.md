@@ -13,6 +13,8 @@ make install               # installs the extension
 
 - Uses BTF `fentry`/`fexit` probes on `tcp_sendmsg`, `tcp_cleanup_rbuf`, `udp{,v6}_sendmsg`, and `udp{,v6}_recvmsg`, excluding loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`).
 - Runs **on demand** via `smp-netmon.socket`: `bpftrace` starts when the dropdown opens and stops 15 seconds after it closes (0% CPU when idle).
+- Shows live `↓ DOWN`, `↑ UP`, and combined cumulative `TOTAL` usage since the dropdown opened; displays the union of the top 5 apps by cumulative usage and top 5 by real-time usage (may exceed 5 rows), sorted by cumulative usage.
+- Status bar network speed refreshes every 1 second independently of the general refresh interval (minimum 2 seconds).
 - Toggle visibility in Preferences under **Menu → Show Top Network Apps Card**.
 - Remove the helper anytime with `sudo ./helper/uninstall.sh`.
 

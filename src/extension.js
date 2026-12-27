@@ -176,6 +176,22 @@ function formatBytes(kB) {
 }
 
 /**
+ * Format a byte count to a compact human-readable string (stays in bytes).
+ */
+function formatTotalBytes(bytes) {
+    const b = Math.max(0, Math.round(bytes));
+    if (b >= 1099511627776)
+        return `${(b / 1099511627776).toFixed(2)} TB`;
+    if (b >= 1073741824)
+        return `${(b / 1073741824).toFixed(2)} GB`;
+    if (b >= 1048576)
+        return `${(b / 1048576).toFixed(1)} MB`;
+    if (b >= 1024)
+        return `${(b / 1024).toFixed(1)} KB`;
+    return `${b} B`;
+}
+
+/**
  * Format a network speed given in bytes/second to a human-readable string.
  * When useBits is true, render as a bit rate (kbps/Mbps/Gbps) instead.
  * Bit rates use decimal (1000-based) units by convention; byte rates binary.
@@ -2477,6 +2493,10 @@ class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
             text: '↑ UP',
             style_class: 'smp-section-subtitle smp-netapp-col-rate',
         }));
+        cols.add_child(new St.Label({
+            text: 'TOTAL',
+            style_class: 'smp-section-subtitle smp-netapp-col-rate',
+        }));
         this._columnsHeader = cols;
         this._columnsHeader.visible = false;
         this.add_child(cols);
@@ -2497,15 +2517,13 @@ class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
         this.add_child(this._statusLabel);
     }
 
-    update(payload, useBits = false) {
-        const status = payload?.status ?? 'starting';
+    update(state, useBits = false) {
+        const status = state?.status ?? 'starting';
         if (status === 'ok') {
             this._badgeLabel.text = 'LIVE';
             this._badgeLabel.style_class = 'smp-netapp-badge';
 
-            const apps = Array.isArray(payload.apps)
-                ? payload.apps.slice(0, MAX_NET_APPS)
-                : [];
+            const apps = Array.isArray(state.rows) ? state.rows : [];
 
             if (apps.length === 0) {
                 this._columnsHeader.visible = false;
@@ -2530,8 +2548,9 @@ class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
                 } else {
                     row.pids.visible = false;
                 }
-                row.down.text = app.rx > 0 ? formatSpeed(app.rx, useBits) : '—';
-                row.up.text = app.tx > 0 ? formatSpeed(app.tx, useBits) : '—';
+                row.down.text = app.lastRx > 0 ? formatSpeed(app.lastRx, useBits) : '—';
+                row.up.text = app.lastTx > 0 ? formatSpeed(app.lastTx, useBits) : '—';
+                row.total.text = formatTotalBytes(app.totalBytes || 0);
             });
             return;
         }
@@ -2548,12 +2567,12 @@ class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
         } else if (status === 'unavailable') {
             this._badgeLabel.text = 'OFFLINE';
             this._badgeLabel.style_class = 'smp-netapp-badge smp-netapp-badge-muted';
-            this._statusLabel.text = payload.error ||
+            this._statusLabel.text = state.error ||
                 'Helper not installed — run sudo ./helper/install.sh';
         } else {
             this._badgeLabel.text = 'ERROR';
             this._badgeLabel.style_class = 'smp-netapp-badge smp-netapp-badge-muted';
-            this._statusLabel.text = payload.error || 'Per-process network monitor unavailable';
+            this._statusLabel.text = state.error || 'Per-process network monitor unavailable';
         }
     }
 
@@ -2596,8 +2615,15 @@ class NetworkAppsCardItem extends PopupMenu.PopupBaseMenuItem {
         });
         root.add_child(up);
 
+        const total = new St.Label({
+            style_class: 'smp-netapp-total',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_align: Clutter.ActorAlign.END,
+        });
+        root.add_child(total);
+
         this._rowsContainer.add_child(root);
-        return {root, name, pids, down, up};
+        return {root, name, pids, down, up, total};
     }
 });
 
@@ -2765,15 +2791,14 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._extension = extension;
         this._settings = extension.getSettings();
         this._metrics = new SystemMetrics();
-        this._lastNetAppsPayload = {status: 'starting', apps: []};
+        this._netAppsTotals = new Map();
+        this._netAppsLastSeq = null;
+        this._netAppsViewState = {status: 'starting', rows: []};
         this._netAppsClient = new NetAppsClient(payload => {
-            this._lastNetAppsPayload = payload;
-            if (this._netAppsCard && this._shouldUpdateCard(this._netAppsCard)) {
-                const useBits = this._settings.get_string('network-unit') === 'bits';
-                this._netAppsCard.update(payload, useBits);
-            }
+            this._handleNetAppsPayload(payload);
         });
         this._timerId = null;
+        this._netTimerId = null;
         this._seedTimeoutId = null;
         this._queuedRefreshId = null;
 
@@ -2782,6 +2807,8 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._cancellable = new Gio.Cancellable();
         this._diskQueryPending = false;
         this._gpuQueryPending = false;
+        this._netQueryPending = false;
+        this._lastNet = null;
 
         // Set once a refresh learns no GPU here can report a usage figure —
         // either none is present, or none has a driver that publishes one.
@@ -2823,7 +2850,12 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this.menu.connectObject(
             'open-state-changed', (_menu, isOpen) => {
                 if (isOpen) {
-                    this._refreshAll();
+                    this._resetNetAppsSession();
+                    if (this._lastNet && this._shouldUpdateCard(this._netCard)) {
+                        const useBits = this._settings.get_string('network-unit') === 'bits';
+                        this._netCard.update(this._lastNet, useBits);
+                    }
+                    this._refreshAll(false);
                     this._syncNetAppsStream();
                 } else {
                     this._netAppsClient.stop();
@@ -2863,6 +2895,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         // ── Initial settings + seed + timer ──
         this._applySettings();
         this._startTimer();
+        this._startNetworkTimer();
         this._seedAndRefresh();
     }
 
@@ -3020,11 +3053,122 @@ class SystemMonitorIndicator extends PanelMenu.Button {
             this._syncNetAppsStream();
             if (showNetAppsCard) {
                 const useBits = this._settings.get_string('network-unit') === 'bits';
-                this._netAppsCard.update(this._lastNetAppsPayload, useBits);
+                this._netAppsCard.update(this._netAppsViewState, useBits);
             }
         }
 
         this._applyPanelOrder();
+    }
+
+    _resetNetAppsSession() {
+        this._netAppsTotals.clear();
+        this._netAppsLastSeq = null;
+        this._netAppsViewState = {status: 'starting', rows: []};
+        if (this._netAppsCard) {
+            const useBits = this._settings.get_string('network-unit') === 'bits';
+            this._netAppsCard.update(this._netAppsViewState, useBits);
+        }
+    }
+
+    _handleNetAppsPayload(payload) {
+        const status = payload?.status ?? 'starting';
+        if (status !== 'ok') {
+            this._netAppsViewState = {
+                status,
+                error: payload?.error,
+                rows: [],
+            };
+            if (this._netAppsCard && this._shouldUpdateCard(this._netAppsCard)) {
+                const useBits = this._settings.get_string('network-unit') === 'bits';
+                this._netAppsCard.update(this._netAppsViewState, useBits);
+            }
+            return;
+        }
+
+        // Skip replayed pre-open snapshots from a warm helper so cumulative
+        // totals strictly start from when the dropdown was opened.
+        if (payload.cached)
+            return;
+
+        if (typeof payload.seq === 'number') {
+            if (payload.seq === this._netAppsLastSeq)
+                return;
+            this._netAppsLastSeq = payload.seq;
+        }
+
+        const interval = typeof payload.interval === 'number' && payload.interval > 0
+            ? payload.interval
+            : 1.0;
+
+        for (const entry of this._netAppsTotals.values()) {
+            entry.lastRx = 0;
+            entry.lastTx = 0;
+        }
+
+        const apps = Array.isArray(payload.apps) ? payload.apps : [];
+        const activeEntries = [];
+        for (const app of apps) {
+            const name = app?.name || 'unknown';
+            const rx = Math.max(0, app?.rx || 0);
+            const tx = Math.max(0, app?.tx || 0);
+            const rxBytes = typeof app?.rxBytes === 'number'
+                ? Math.max(0, app.rxBytes)
+                : Math.round(rx * interval);
+            const txBytes = typeof app?.txBytes === 'number'
+                ? Math.max(0, app.txBytes)
+                : Math.round(tx * interval);
+
+            let entry = this._netAppsTotals.get(name);
+            if (!entry) {
+                entry = {
+                    name,
+                    totalBytes: 0,
+                    lastRx: 0,
+                    lastTx: 0,
+                    pids: 1,
+                };
+                this._netAppsTotals.set(name, entry);
+            }
+            entry.totalBytes += rxBytes + txBytes;
+            entry.lastRx = rx;
+            entry.lastTx = tx;
+            entry.pids = Math.max(1, app?.pids || 1);
+            if (rx + tx > 0)
+                activeEntries.push(entry);
+        }
+
+        const cmpCumulative = (a, b) =>
+            (b.totalBytes - a.totalBytes) ||
+            ((b.lastRx + b.lastTx) - (a.lastRx + a.lastTx)) ||
+            a.name.localeCompare(b.name);
+
+        const cmpRealtime = (a, b) =>
+            ((b.lastRx + b.lastTx) - (a.lastRx + a.lastTx)) ||
+            (b.totalBytes - a.totalBytes) ||
+            a.name.localeCompare(b.name);
+
+        const topCumulative = [...this._netAppsTotals.values()]
+            .filter(entry => entry.totalBytes > 0)
+            .sort(cmpCumulative)
+            .slice(0, MAX_NET_APPS);
+
+        const topRealtime = [...activeEntries]
+            .sort(cmpRealtime)
+            .slice(0, MAX_NET_APPS);
+
+        const combined = new Map();
+        for (const entry of topCumulative)
+            combined.set(entry.name, entry);
+        for (const entry of topRealtime)
+            combined.set(entry.name, entry);
+
+        const rows = [...combined.values()].sort(cmpCumulative);
+        this._netAppsViewState = {status: 'ok', rows};
+
+        if (this._netAppsCard && this._shouldUpdateCard(this._netAppsCard)) {
+            const useBits = this._settings.get_string('network-unit') === 'bits';
+            this._netAppsCard.update(this._netAppsViewState, useBits);
+        }
     }
 
     _syncNetAppsStream() {
@@ -3074,7 +3218,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
             GLib.PRIORITY_DEFAULT,
             interval,
             () => {
-                this._refreshAll();
+                this._refreshAll(false);
                 return GLib.SOURCE_CONTINUE;
             }
         );
@@ -3084,6 +3228,29 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = null;
+        }
+    }
+
+    _startNetworkTimer() {
+        this._stopNetworkTimer();
+        this._netTimerId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT,
+            1,
+            () => {
+                if (this._isVisible(this._netBox, this._netCard)) {
+                    this._refreshNetwork().catch(e => {
+                        console.error('System Monitor: network refresh failed', e);
+                    });
+                }
+                return GLib.SOURCE_CONTINUE;
+            }
+        );
+    }
+
+    _stopNetworkTimer() {
+        if (this._netTimerId) {
+            GLib.source_remove(this._netTimerId);
+            this._netTimerId = null;
         }
     }
 
@@ -3110,15 +3277,18 @@ class SystemMonitorIndicator extends PanelMenu.Button {
 
     // Each metric refreshes independently and concurrently, with its own
     // error handling, so a slow or failing one never blocks the others.
-    _refreshAll() {
+    // Network speed runs on its own 1-second timer, so callers can pass
+    // includeNetwork = false to avoid shrinking its sampling delta.
+    _refreshAll(includeNetwork = true) {
         const metrics = [
             ['CPU', this._cpuBox, this._cpuCard, () => this._refreshCpu()],
             ['GPU', this._gpuBox, this._gpuCard, () => this._refreshGpu()],
             ['memory', this._memBox, this._memCard, () => this._refreshMemory()],
             ['disk', this._diskBox, this._diskCard, () => this._refreshDisk()],
             ['temperature', this._tempBox, this._tempCard, () => this._refreshTemperature()],
-            ['network', this._netBox, this._netCard, () => this._refreshNetwork()],
         ];
+        if (includeNetwork)
+            metrics.push(['network', this._netBox, this._netCard, () => this._refreshNetwork()]);
 
         if (!this.mapped)
             this._missedRefresh = true;
@@ -3273,12 +3443,22 @@ class SystemMonitorIndicator extends PanelMenu.Button {
     }
 
     async _refreshNetwork() {
-        const useBits = this._settings.get_string('network-unit') === 'bits';
+        if (this._netQueryPending)
+            return;
 
-        const net = await this._metrics.getNetworkSpeed();
+        const useBits = this._settings.get_string('network-unit') === 'bits';
+        this._netQueryPending = true;
+
+        let net;
+        try {
+            net = await this._metrics.getNetworkSpeed();
+        } finally {
+            this._netQueryPending = false;
+        }
         if (!this._cancellable || this._cancellable.is_cancelled())
             return;
 
+        this._lastNet = net;
         this._netBox.label.text =
             `↓${formatSpeedCompact(net.rxSpeed, useBits)} ↑${formatSpeedCompact(net.txSpeed, useBits)}`;
         // Network has no percentage scale, so keep the panel label neutral.
@@ -3290,6 +3470,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
 
     destroy() {
         this._stopTimer();
+        this._stopNetworkTimer();
 
         // Outstanding statfs callbacks would otherwise fire against a
         // half-torn-down indicator.

@@ -26,7 +26,7 @@ import time
 
 DEFAULT_SCRIPT = "/usr/local/libexec/smp-netmon.bt"
 DEFAULT_IDLE_GRACE_SECONDS = 15.0
-MAX_APPS_EMITTED = 10
+MAX_APPS_EMITTED = 50
 RETRY_BACKOFF_SECONDS = 3.0
 SD_LISTEN_FDS_START = 3
 
@@ -79,7 +79,7 @@ def parse_map_entries(mapping):
     return parsed
 
 
-def build_snapshot(rx_map, tx_map, elapsed):
+def build_snapshot(rx_map, tx_map, elapsed, seq):
     """Aggregate (pid, comm) byte counts by process name and compute B/s."""
     dt = max(0.25, elapsed)
     by_name = {}
@@ -100,9 +100,11 @@ def build_snapshot(rx_map, tx_map, elapsed):
     total_tx = 0
     apps = []
     for name, entry in by_name.items():
-        rx_bps = round(entry["rx"] / dt)
-        tx_bps = round(entry["tx"] / dt)
-        if rx_bps <= 0 and tx_bps <= 0:
+        raw_rx = int(entry["rx"])
+        raw_tx = int(entry["tx"])
+        rx_bps = round(raw_rx / dt)
+        tx_bps = round(raw_tx / dt)
+        if raw_rx <= 0 and raw_tx <= 0:
             continue
         total_rx += rx_bps
         total_tx += tx_bps
@@ -110,12 +112,15 @@ def build_snapshot(rx_map, tx_map, elapsed):
             "name": name,
             "rx": rx_bps,
             "tx": tx_bps,
+            "rxBytes": raw_rx,
+            "txBytes": raw_tx,
             "pids": len(entry["pids"]) or 1,
         })
 
     apps.sort(key=lambda a: (a["rx"] + a["tx"], a["rx"], a["tx"]), reverse=True)
     return {
         "status": "ok",
+        "seq": seq,
         "interval": round(dt, 2),
         "totalRx": total_rx,
         "totalTx": total_tx,
@@ -148,7 +153,9 @@ class NetmonHelper:
         self.pending_rx = {}
         self.pending_tx = {}
         self.last_tick_time = None
+        self.seq = 0
         self.last_payload = encode_line({"status": "starting", "interval": 1.0, "apps": []})
+        self.last_cached_payload = self.last_payload
         self.has_live_sample = False
 
         self.idle_deadline = time.monotonic() + self.idle_grace
@@ -206,6 +213,7 @@ class NetmonHelper:
         self.last_tick_time = None
         self.has_live_sample = False
         self.last_payload = encode_line({"status": "starting", "interval": 1.0, "apps": []})
+        self.last_cached_payload = self.last_payload
 
     def _stop_bpftrace(self):
         proc = self.proc
@@ -256,6 +264,7 @@ class NetmonHelper:
     def _broadcast_error(self, message):
         payload = encode_line({"status": "error", "error": message, "interval": 1.0, "apps": []})
         self.last_payload = payload
+        self.last_cached_payload = payload
         self._broadcast_raw(payload)
 
     def _accept_clients(self):
@@ -275,7 +284,7 @@ class NetmonHelper:
             if self.proc is None:
                 self._start_bpftrace()
             try:
-                conn.sendall(self.last_payload)
+                conn.sendall(self.last_cached_payload)
             except (BrokenPipeError, ConnectionResetError, BlockingIOError, OSError):
                 self._drop_client(conn)
 
@@ -385,14 +394,17 @@ class NetmonHelper:
             now = time.monotonic()
             elapsed = 1.0 if self.last_tick_time is None else (now - self.last_tick_time)
             self.last_tick_time = now
+            self.seq += 1
             self.has_live_sample = True
             self.retry_after = 0.0
 
-            snapshot = build_snapshot(self.pending_rx, self.pending_tx, elapsed)
+            snapshot = build_snapshot(self.pending_rx, self.pending_tx, elapsed, self.seq)
             self.pending_rx = {}
             self.pending_tx = {}
             payload = encode_line(snapshot)
             self.last_payload = payload
+            cached_snapshot = dict(snapshot, cached=True)
+            self.last_cached_payload = encode_line(cached_snapshot)
             self._broadcast_raw(payload)
 
     def run(self):
